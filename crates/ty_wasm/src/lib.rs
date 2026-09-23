@@ -19,8 +19,8 @@ use ruff_source_file::{LineIndex, OneIndexed, SourceLocation};
 use ruff_text_size::{Ranged, TextSize};
 use ty_ide::{
     CompletionCapabilities, Hint as IdeHint, InlayHintSettings, MarkupKind, RangedValue,
-    can_rename, document_highlights, find_references, goto_declaration, goto_definition,
-    goto_type_definition, hover, inlay_hints, rename,
+    document_highlights, find_references, goto_declaration, goto_definition, goto_type_definition,
+    hover, inlay_hints, prepare_rename, rename,
 };
 use ty_ide::{NavigationTarget, NavigationTargets, hints, signature_help};
 use ty_project::metadata::options::Options;
@@ -445,12 +445,14 @@ impl Workspace {
 
         let offset = position.to_text_size(&source, &index, self.position_encoding)?;
 
-        let Some(range) = can_rename(&self.db, self.db.program_file(file_id.file), offset) else {
+        let Some(prepared) =
+            prepare_rename(&self.db, self.db.program_file(file_id.file), offset, None)
+        else {
             return Ok(None);
         };
 
         Ok(Some(Range::from_text_range(
-            range,
+            prepared.range,
             &index,
             &source,
             self.position_encoding,
@@ -470,15 +472,12 @@ impl Workspace {
         let offset = position.to_text_size(&source, &index, self.position_encoding)?;
         let program_file = self.db.program_file(file_id.file);
 
-        if can_rename(&self.db, program_file, offset).is_none() {
-            return Ok(Vec::new());
-        }
-
-        let Some(rename_results) = rename(&self.db, program_file, offset, new_name) else {
+        let Some(rename_results) = rename(&self.db, program_file, offset, new_name, None) else {
             return Ok(Vec::new());
         };
 
         Ok(rename_results
+            .locations
             .into_iter()
             .map(|target| RenameEdit {
                 path: target.file().path(&self.db).to_string(),

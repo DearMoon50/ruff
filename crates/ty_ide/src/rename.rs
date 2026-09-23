@@ -1,92 +1,213 @@
-use crate::goto::find_goto_target;
-use crate::references::{ReferencesMode, references};
-use crate::{Db, ReferenceTarget};
-use ruff_db::files::File;
-use ruff_text_size::{Ranged, TextSize};
+use crate::goto::{Definitions, GotoTarget, find_goto_target};
+use crate::references::{
+    ReferencesMode, has_any_external_visible_definitions, references_with_definitions,
+};
+use crate::{Db, ReferenceTarget, cached_vendored_root};
+use ruff_db::files::{File, FilePath};
+use ruff_db::system::SystemPathBuf;
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use rustc_hash::FxHashSet;
+use ty_project::script_program;
 use ty_python_core::ProgramFile;
-use ty_python_semantic::SemanticModel;
+use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
+use ty_python_core::program::Program;
+use ty_python_core::scope::NodeWithScopeKind;
+use ty_python_semantic::{ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
-/// Returns the range of the symbol if it can be renamed, None if not.
-pub fn can_rename(
+/// Checks whether the occurrence at `offset` can be renamed.
+///
+/// Pass the editor's open project files to allow a rename from an unindexed file.
+pub fn prepare_rename(
     db: &dyn Db,
     file: ProgramFile<'_>,
     offset: TextSize,
-) -> Option<ruff_text_size::TextRange> {
-    let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db));
-    let module = parsed.load(db);
-    let source_file = file.file(db);
+    open_files: Option<&FxHashSet<File>>,
+) -> Option<PreparedRename> {
+    let module = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
     let model = SemanticModel::new(db, file);
-
-    // Get the definitions for the symbol at the offset
     let goto_target = find_goto_target(&model, &module, offset)?;
-
-    // Don't allow renaming of import module components
-    if matches!(
-        goto_target,
-        crate::goto::GotoTarget::ImportModuleComponent { .. }
-    ) {
-        return None;
-    }
-
-    let current_file_in_project = is_file_in_project(db, source_file);
-
-    let declaration_targets = goto_target
-        .definitions(&model, ReferencesMode::Rename.to_import_alias_resolution())?
-        .goto_declaration(&model, &goto_target)?
-        .into_navigation_targets(model.db());
-
-    for target in &declaration_targets {
-        let target_file = target.file();
-
-        // If definition is outside the project, refuse rename
-        if !is_file_in_project(db, target_file) {
-            return None;
-        }
-
-        // If current file is not in project and any definition is outside current file, refuse rename
-        if !current_file_in_project && target_file != source_file {
-            return None;
-        }
-    }
-
-    Some(goto_target.range())
+    let target = validate_rename(db, &model, &goto_target, open_files)?;
+    Some(PreparedRename {
+        range: goto_target.range(),
+        requires_confirmation: target.requires_confirmation,
+    })
 }
 
-/// Perform a rename operation on the symbol at the given position.
-/// Returns all locations that need to be updated with the new name.
+/// The result of preparing a symbol rename.
+pub struct PreparedRename {
+    /// The range of the selected occurrence.
+    pub range: TextRange,
+    /// Whether the caller must confirm a rename that may miss references in other files.
+    pub requires_confirmation: bool,
+}
+
+/// Computes the locations to edit when renaming the selected symbol.
+///
+/// Pass the editor's open project files to allow a rename from an unindexed file.
 pub fn rename(
     db: &dyn Db,
     file: ProgramFile<'_>,
     offset: TextSize,
     new_name: &str,
-) -> Option<Vec<ReferenceTarget>> {
-    let parsed = ruff_db::parsed::parsed_module(db, file.python_file(db));
-    let module = parsed.load(db);
-    let model = SemanticModel::new(db, file);
-
-    // Get the definitions for the symbol at the offset
-    let goto_target = find_goto_target(&model, &module, offset)?;
-
-    // Clients shouldn't call us with an empty new name, but just in case...
+    open_files: Option<&FxHashSet<File>>,
+) -> Option<RenameEdits> {
     if new_name.is_empty() {
         return None;
     }
 
-    // Determine if we should do a multi-file rename or single-file rename
-    // based on whether the current file is part of the project
-    let current_file_in_project = is_file_in_project(db, file.file(db));
-
-    // Choose the appropriate rename mode:
-    // - If current file is in project, do multi-file rename
-    // - If current file is not in project, limit to single-file rename
-    let rename_mode = if current_file_in_project {
+    let module = ruff_db::parsed::parsed_module(db, file.python_file(db)).load(db);
+    let model = SemanticModel::new(db, file);
+    let goto_target = find_goto_target(&model, &module, offset)?;
+    let target = validate_rename(db, &model, &goto_target, open_files)?;
+    let mode = if target.is_indexed {
         ReferencesMode::RenameMultiFile
     } else {
         ReferencesMode::Rename
     };
+    let locations =
+        references_with_definitions(db, &model, &goto_target, target.definitions, mode)?;
+    Some(RenameEdits {
+        locations,
+        requires_confirmation: target.requires_confirmation,
+    })
+}
 
-    // Find all references that need to be renamed
-    references(db, file, &goto_target, rename_mode)
+/// The locations of a rename and its confirmation requirement.
+pub struct RenameEdits {
+    /// The occurrences to replace with the new name.
+    pub locations: Vec<ReferenceTarget>,
+    /// Whether the caller must confirm the edits before applying them.
+    pub requires_confirmation: bool,
+}
+
+struct RenameTarget<'db> {
+    definitions: Definitions<'db>,
+    is_indexed: bool,
+    requires_confirmation: bool,
+}
+
+fn validate_rename<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    goto_target: &GotoTarget,
+    open_files: Option<&FxHashSet<File>>,
+) -> Option<RenameTarget<'db>> {
+    if matches!(goto_target, GotoTarget::ImportModuleComponent { .. }) {
+        return None;
+    }
+
+    let source_file = model.file();
+    let is_indexed = is_file_in_project(db, source_file);
+    if !is_indexed {
+        let open_files = open_files.filter(|files| files.contains(&source_file))?;
+        let roots = protected_rename_roots(db, model.program_file().program(db), open_files);
+        if !is_renamable_user_file(db, source_file, &roots) {
+            return None;
+        }
+    }
+
+    let definitions = goto_target
+        .definitions(model, ImportAliasResolution::PreserveAliases)?
+        .goto_declaration(model, goto_target)?;
+    for definition in &definitions {
+        let target_file = match definition {
+            ResolvedDefinition::Definition(definition) => definition.file(db),
+            ResolvedDefinition::Module(file) => file.file(db),
+            ResolvedDefinition::FileWithRange(range) => range.file(),
+        };
+        if target_file != source_file && (!is_indexed || !is_file_in_project(db, target_file)) {
+            return None;
+        }
+    }
+
+    let requires_confirmation = !is_indexed && can_have_external_references(db, &definitions);
+    Some(RenameTarget {
+        definitions,
+        is_indexed,
+        requires_confirmation,
+    })
+}
+
+fn can_have_external_references(db: &dyn Db, definitions: &Definitions<'_>) -> bool {
+    has_any_external_visible_definitions(db, definitions)
+        || definitions
+            .iter()
+            .filter_map(ResolvedDefinition::definition)
+            .any(|definition| {
+                // Keyword parameters and explicit global bindings can be used outside this file.
+                can_pass_by_keyword(db, definition)
+                    || definition.place(db).as_symbol().is_some_and(|symbol| {
+                        ty_python_core::semantic_index(db, definition.program_file(db))
+                            .symbol_resolves_to_global_scope(symbol, definition.file_scope(db))
+                    })
+            })
+}
+
+fn can_pass_by_keyword<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let parameter = match definition.kind(db) {
+        DefinitionKind::Parameter(parameter) => parameter,
+        DefinitionKind::LambdaParameter(lambda) => &lambda.parameter,
+        _ => return false,
+    };
+    let ParameterDefinitionNodeKind::Parameter(parameter) = parameter else {
+        return false;
+    };
+
+    let module = ruff_db::parsed::parsed_module(db, definition.python_file(db)).load(db);
+    let name = &parameter.node(&module).parameter.name;
+    let parameters = match definition.scope(db).node(db) {
+        NodeWithScopeKind::Function(function) => Some(function.node(&module).parameters.as_ref()),
+        NodeWithScopeKind::Lambda(lambda) => lambda.node(&module).parameters.as_deref(),
+        _ => None,
+    };
+    parameters.is_none_or(|parameters| {
+        parameters
+            .args
+            .iter()
+            .chain(&parameters.kwonlyargs)
+            .any(|parameter| parameter.parameter.name.id == name.id)
+    })
+}
+
+fn protected_rename_roots<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    open_files: &FxHashSet<File>,
+) -> FxHashSet<SystemPathBuf> {
+    // Workspace routing can select the project program for a dependency of an open script.
+    let mut programs: FxHashSet<_> = open_files
+        .iter()
+        .filter_map(|file| script_program(db, *file))
+        .collect();
+    programs.extend([program, db.project().program(db)]);
+    let mut roots: FxHashSet<_> = programs
+        .into_iter()
+        .flat_map(|program| program.search_paths(db).environment_dependency_roots())
+        .map(ruff_db::system::SystemPath::to_path_buf)
+        .chain(cached_vendored_root(db))
+        .collect();
+    let canonical_roots: Vec<_> = roots
+        .iter()
+        .filter_map(|root| db.system().canonicalize_path(root).ok())
+        .collect();
+    roots.extend(canonical_roots);
+    roots
+}
+
+fn is_renamable_user_file(db: &dyn Db, file: File, roots: &FxHashSet<SystemPathBuf>) -> bool {
+    match file.path(db) {
+        FilePath::System(path) => {
+            let canonical = db.system().canonicalize_path(path).ok();
+            !roots.iter().any(|root| {
+                path.starts_with(root)
+                    || canonical
+                        .as_ref()
+                        .is_some_and(|path| path.starts_with(root))
+            })
+        }
+        FilePath::SystemVirtual(_) => true,
+        FilePath::Vendored(_) => false,
+    }
 }
 
 /// Helper function to check if a file is included in the project.
@@ -105,32 +226,28 @@ mod tests {
 
     impl CursorTest {
         fn prepare_rename(&self) -> String {
-            let Some(range) = salsa::attach(&self.db, || {
-                can_rename(
+            let Some(prepared) = salsa::attach(&self.db, || {
+                prepare_rename(
                     &self.db,
                     self.program_file(self.cursor.file),
                     self.cursor.offset,
+                    None,
                 )
             }) else {
                 return "Cannot rename".to_string();
             };
 
-            format!("Can rename symbol at range {range:?}")
+            format!("Can rename symbol at range {:?}", prepared.range)
         }
 
         fn rename(&self, new_name: &str) -> String {
             let rename_results = salsa::attach(&self.db, || {
-                can_rename(
-                    &self.db,
-                    self.program_file(self.cursor.file),
-                    self.cursor.offset,
-                )?;
-
                 rename(
                     &self.db,
                     self.program_file(self.cursor.file),
                     self.cursor.offset,
                     new_name,
+                    None,
                 )
             });
 
@@ -138,13 +255,14 @@ mod tests {
                 return "Cannot rename".to_string();
             };
 
-            if rename_results.is_empty() {
+            if rename_results.locations.is_empty() {
                 return "No locations to rename".to_string();
             }
 
             // Create a single diagnostic with multiple annotations
             let rename_diagnostic = RenameResultSet {
                 locations: rename_results
+                    .locations
                     .into_iter()
                     .map(|ref_item| FileRange::new(ref_item.file(), ref_item.range()))
                     .collect(),

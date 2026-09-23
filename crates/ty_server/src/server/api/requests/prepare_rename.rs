@@ -1,15 +1,17 @@
 use std::borrow::Cow;
 
 use lsp_types::{PrepareRenameParams, PrepareRenameRequest, PrepareRenameResult, Uri};
-use ty_ide::can_rename;
+use ty_ide::prepare_rename;
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
+use super::rename::check_confirmation;
 use crate::document::{PositionExt, ToRangeExt};
 use crate::server::api::traits::{
     BackgroundDocumentRequestHandler, RequestHandler, RetriableRequestHandler,
 };
-use crate::session::DocumentSnapshot;
 use crate::session::client::Client;
+use crate::session::index::DocumentError;
+use crate::session::{DocumentSnapshot, Session};
 
 pub(crate) struct PrepareRenameRequestHandler;
 
@@ -20,6 +22,10 @@ impl RequestHandler for PrepareRenameRequestHandler {
 impl BackgroundDocumentRequestHandler for PrepareRenameRequestHandler {
     fn document_uri(params: &PrepareRenameParams) -> Cow<'_, Uri> {
         Cow::Borrowed(&params.text_document_position_params.text_document.uri)
+    }
+
+    fn snapshot_document(session: &Session, uri: &Uri) -> Result<DocumentSnapshot, DocumentError> {
+        session.snapshot_document_with_open_files(uri, |document, _| document.is_open())
     }
 
     fn run_with_snapshot(
@@ -48,11 +54,16 @@ impl BackgroundDocumentRequestHandler for PrepareRenameRequestHandler {
             return Ok(None);
         };
 
-        let Some(range) = can_rename(db, db.program_file(file), offset) else {
+        let Some(prepared) =
+            prepare_rename(db, db.program_file(file), offset, snapshot.open_files())
+        else {
             return Ok(None);
         };
 
-        let Some(lsp_range) = range
+        check_confirmation(snapshot, prepared.requires_confirmation)?;
+
+        let Some(lsp_range) = prepared
+            .range
             .to_lsp_range(db, file, snapshot.encoding())
             .map(|lsp_range| lsp_range.local_range())
         else {

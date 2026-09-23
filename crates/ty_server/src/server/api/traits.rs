@@ -34,6 +34,7 @@
 //! traits in action.
 
 use crate::session::client::Client;
+use crate::session::index::DocumentError;
 use crate::session::{DocumentSnapshot, Session, SessionSnapshot};
 use lsp_server::RequestId;
 use std::borrow::Cow;
@@ -89,6 +90,11 @@ pub(super) trait BackgroundDocumentRequestHandler: RetriableRequestHandler {
         params: &<<Self as RequestHandler>::RequestType as Request>::Params,
     ) -> Cow<'_, Uri>;
 
+    /// Captures the request's input while the session is available on the main thread.
+    fn snapshot_document(session: &Session, uri: &Uri) -> Result<DocumentSnapshot, DocumentError> {
+        session.snapshot_document(uri)
+    }
+
     /// Processes the request parameters and returns the LSP request result.
     ///
     /// This is the main method that handlers implement. It takes the request parameters
@@ -112,7 +118,9 @@ pub(super) trait BackgroundDocumentRequestHandler: RetriableRequestHandler {
     ) {
         let result = Self::run_with_snapshot(db, &snapshot, client, params);
 
-        if let Err(err) = &result {
+        if let Err(err) = &result
+            && !matches!(err.code, lsp_server::ErrorCode::RequestFailed)
+        {
             tracing::error!("An error occurred with request ID {id}: {err}");
             client.show_error_message(format!(
                 "ty encountered a problem. {}",

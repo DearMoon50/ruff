@@ -39,6 +39,7 @@ bitflags::bitflags! {
         const IMPLEMENTATION_LINK_SUPPORT = 1 << 21;
         const TRIGGER_SIGNATURE_HELP_COMMAND = 1 << 22;
         const SEMANTIC_TOKENS_REFRESH = 1 << 23;
+        const RENAME_CONFIRMATION = 1 << 24;
     }
 }
 
@@ -213,11 +214,27 @@ impl ResolvedClientCapabilities {
         self.contains(Self::TRIGGER_SIGNATURE_HELP_COMMAND)
     }
 
+    /// Returns whether the client can confirm annotated rename edits.
+    pub(crate) const fn supports_rename_confirmation(self) -> bool {
+        self.contains(Self::RENAME_CONFIRMATION)
+    }
+
     pub(super) fn new(client_capabilities: &ClientCapabilities) -> Self {
         let mut flags = Self::empty();
 
         let workspace = client_capabilities.workspace.as_ref();
         let text_document = client_capabilities.text_document.as_ref();
+
+        if text_document.and_then(|document| document.rename.as_ref()?.honors_change_annotations)
+            == Some(true)
+            && workspace
+                .and_then(|workspace| workspace.workspace_edit.as_ref())
+                .is_some_and(|edit| {
+                    edit.document_changes == Some(true) && edit.change_annotation_support.is_some()
+                })
+        {
+            flags |= Self::RENAME_CONFIRMATION;
+        }
 
         if workspace
             .and_then(|workspace| workspace.diagnostics.as_ref()?.refresh_support)

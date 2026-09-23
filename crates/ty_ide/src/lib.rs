@@ -58,7 +58,7 @@ pub use inlay_hints::{
 };
 pub use markup::MarkupKind;
 pub use references::ReferencesMode;
-pub use rename::{can_rename, rename};
+pub use rename::{PreparedRename, RenameEdits, prepare_rename, rename};
 pub use selection_range::selection_range;
 pub use semantic_tokens::{
     SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokens, semantic_tokens,

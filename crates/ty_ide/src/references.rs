@@ -97,11 +97,20 @@ pub(crate) fn references(
     mode: ReferencesMode,
 ) -> Option<Vec<ReferenceTarget>> {
     let model = SemanticModel::new(db, file);
-    let target_text = goto_target.to_string()?;
-
     let target_definitions = goto_target
         .definitions(&model, mode.to_import_alias_resolution())?
         .goto_declaration(&model, goto_target)?;
+    references_with_definitions(db, &model, goto_target, target_definitions, mode)
+}
+
+pub(crate) fn references_with_definitions<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    goto_target: &GotoTarget,
+    target_definitions: Definitions<'db>,
+    mode: ReferencesMode,
+) -> Option<Vec<ReferenceTarget>> {
+    let target_text = goto_target.to_string()?;
     let import_alias_resolution = mode.to_import_alias_resolution();
     // An identifier can have both ordinary Python references and pytest fixture references.
     // Keep its Python definitions alongside any fixture roots used for the same search.
@@ -109,7 +118,7 @@ pub(crate) fn references(
         mode,
         ReferencesMode::References | ReferencesMode::ReferencesSkipDeclaration
     )
-    .then(|| FixtureReferenceTarget::from_goto_target(&model, goto_target, &target_text))
+    .then(|| FixtureReferenceTarget::from_goto_target(model, goto_target, &target_text))
     .flatten();
     let fixture_resolution = fixture_target.map(|target| target.resolution);
 
@@ -131,7 +140,7 @@ pub(crate) fn references(
     };
     references_for_search(
         db,
-        file,
+        model.program_file(),
         &search,
         mode,
         is_externally_visible_symbol,
@@ -804,7 +813,19 @@ impl<'a> LocalReferencesFinder<'a> {
             && goto_target
                 .definitions(self.model, self.search.import_alias_resolution)
                 .and_then(|definitions| definitions.goto_declaration(self.model, &goto_target))
-                .is_some_and(|definitions| self.search.target_definitions.intersects(&definitions));
+                .is_some_and(|definitions| {
+                    if self.mode == ReferencesMode::Rename {
+                        // An occurrence that can also refer to an unrelated definition
+                        // cannot safely be changed by a rename limited to this file.
+                        definitions.iter().all(|definition| {
+                            self.search.target_definitions.iter().any(|target| {
+                                same_rename_binding(self.model.db(), target, definition)
+                            })
+                        })
+                    } else {
+                        self.search.target_definitions.intersects(&definitions)
+                    }
+                });
 
         if !fixture_match && !ordinary_match {
             return;
@@ -1060,6 +1081,23 @@ impl<'a> LocalReferencesFinder<'a> {
                 )
             })
     }
+}
+
+fn same_rename_binding(
+    db: &dyn SemanticDb,
+    left: &ResolvedDefinition<'_>,
+    right: &ResolvedDefinition<'_>,
+) -> bool {
+    left == right
+        || match (left.definition(), right.definition()) {
+            // Several assignments to one lexical name belong to the same rename.
+            (Some(left), Some(right)) => {
+                left.scope(db) == right.scope(db)
+                    && left.place(db).as_symbol().is_some()
+                    && left.place(db) == right.place(db)
+            }
+            _ => false,
+        }
 }
 
 #[cfg(test)]
