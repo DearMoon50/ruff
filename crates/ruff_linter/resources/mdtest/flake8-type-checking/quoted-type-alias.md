@@ -544,6 +544,26 @@ help: Remove quotes
    |
 ```
 
+## Conditional imports
+
+A name imported inside an `if` with no `else` may never be bound, so the alias keeps its quotes
+unless the alias is in the same branch.
+
+```py
+from typing import TypeAlias
+
+from foo import Foo, settings
+
+if settings.ENABLED:
+    from foo import Bar
+
+    # ok: `Bar` exists whenever this line runs
+    a: TypeAlias = type["Bar"] | type[Foo]  # error: [quoted-type-alias]
+
+# ok: `Bar` is missing from the module when `settings.ENABLED` is false
+b: TypeAlias = type["Bar"] | type[Foo]
+```
+
 ## Typing execution context
 
 Within `TYPE_CHECKING`, aliases can remove quotes around names that need not exist at runtime. A use before its definition remains quoted; removing a comment between concatenated string literals is unsafe.

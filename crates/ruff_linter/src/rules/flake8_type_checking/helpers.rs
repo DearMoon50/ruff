@@ -656,11 +656,39 @@ pub(crate) fn quotes_are_unremovable(
             false
         }
         Expr::Name(name) => {
-            semantic.resolve_name(name).is_some()
-                && semantic
-                    .simulate_runtime_load(name, semantic.in_type_checking_block().into())
-                    .is_none()
+            let Some(binding_id) = semantic.resolve_name(name) else {
+                return false;
+            };
+            semantic
+                .simulate_runtime_load(name, semantic.in_type_checking_block().into())
+                .is_none()
+                || is_bound_in_skippable_branch(semantic, semantic.binding(binding_id))
         }
         _ => false,
     }
+}
+
+/// Returns `true` if the binding is only created inside an `if` body with no `else` or `elif`,
+/// and that `if` does not also contain the current statement. When the condition is false the
+/// name is never bound, so evaluating it outside the branch at runtime can raise `NameError`.
+fn is_bound_in_skippable_branch(semantic: &SemanticModel, binding: &Binding) -> bool {
+    let Some(source) = binding.source else {
+        return false;
+    };
+    for stmt in semantic.statements(source) {
+        match stmt {
+            ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => return false,
+            ast::Stmt::If(if_stmt)
+                if if_stmt.elif_else_clauses.is_empty()
+                    && !analyze::typing::is_type_checking_block(if_stmt, semantic)
+                    && !semantic
+                        .current_statements()
+                        .any(|current| std::ptr::eq(current, stmt)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
